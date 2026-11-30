@@ -37,7 +37,8 @@
     The fully qualified domain name or IP address of the Operations instance.
 
 .PARAMETER StartTime
-    The start of the query range. A value with no time zone is read as local time.
+    The start of the query range. A value with no time zone is read as local time; an offset
+    (2025-02-20T00:00:00-06:00) or Z is honoured.
 
 .PARAMETER EndTime
     The end of the query range. A value with no time zone is read as local time.
@@ -100,10 +101,10 @@ param(
     [string]$vROPSFQDN,
 
     [Parameter(Mandatory = $true)]
-    [datetime]$StartTime,
+    [DateTimeOffset]$StartTime,
 
     [Parameter(Mandatory = $true)]
-    [datetime]$EndTime,
+    [DateTimeOffset]$EndTime,
 
     [Parameter(Mandatory = $true)]
     [ValidateSet("MINUTES", "HOURS", "SECONDS", "DAYS", "WEEKS", "MONTHS", "YEARS")]
@@ -144,12 +145,6 @@ $inventoryPageSize = 1000
 $maxMetricColumns = 201
 
 #region Helpers
-function ConvertTo-UnixMs {
-    # A DateTime with no zone is treated as local time, daylight saving included.
-    param([datetime]$Value)
-    return ([DateTimeOffset]$Value).ToUnixTimeMilliseconds()
-}
-
 function Format-Invariant {
     # Numbers and dates are written the same way whatever the machine's regional settings.
     param($Value)
@@ -251,7 +246,10 @@ function Read-MetricsCsv {
 #endregion
 
 #region Validate input
-if ($EndTime -le $StartTime) { throw "EndTime ($EndTime) must be after StartTime ($StartTime)." }
+# Compared as instants, so mixed time zones and the repeated hour at fall-back order correctly.
+$startMs = $StartTime.ToUnixTimeMilliseconds()
+$endMs = $EndTime.ToUnixTimeMilliseconds()
+if ($endMs -le $startMs) { throw "EndTime ($($EndTime.ToString('o'))) must be after StartTime ($($StartTime.ToString('o')))." }
 if (-not (Test-Path -LiteralPath $ObjectCsv)) { throw "Objects CSV not found: $ObjectCsv" }
 if (-not (Test-Path -LiteralPath $MetricsCsv)) { throw "Metrics CSV not found: $MetricsCsv" }
 
@@ -324,8 +322,6 @@ if ($ignoreSSL) { Write-Warning "TLS certificate validation is OFF for this run.
 
 try {
 $apiBase = "https://$vROPSFQDN/suite-api/api"
-$startMs = ConvertTo-UnixMs $StartTime
-$endMs = ConvertTo-UnixMs $EndTime
 
 #region Sign in
 $authBody = @{ username = $userName; password = $password }

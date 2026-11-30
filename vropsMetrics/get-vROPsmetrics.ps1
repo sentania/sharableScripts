@@ -16,7 +16,8 @@
     timestamp. Values are matched to rows by timestamp, so a metric with gaps leaves an empty
     cell instead of shifting later values onto the wrong time.
 
-    Works on Windows PowerShell 5.1 and PowerShell 7.
+    Written for Windows PowerShell 5.1 (with .NET Framework 4.6 or later) and PowerShell 7.
+    Tested on PowerShell 7.
 
 .PARAMETER vROPSUser
     The username for API authentication. Not needed when -Credential is given.
@@ -134,6 +135,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$script:invariant = [System.Globalization.CultureInfo]::InvariantCulture
 
 # How many resources to ask for per inventory page. Operations caps the page size
 # (10000 on 9.x) and silently returns fewer than asked, so page instead of asking big.
@@ -146,6 +148,15 @@ function ConvertTo-UnixMs {
     # A DateTime with no zone is treated as local time, daylight saving included.
     param([datetime]$Value)
     return ([DateTimeOffset]$Value).ToUnixTimeMilliseconds()
+}
+
+function Format-Invariant {
+    # Numbers and dates are written the same way whatever the machine's regional settings.
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [double] -or $Value -is [single]) { return $Value.ToString('R', $script:invariant) }
+    if ($Value -is [System.IFormattable]) { return $Value.ToString($null, $script:invariant) }
+    return $Value
 }
 
 function Get-HttpStatus {
@@ -215,7 +226,8 @@ function Read-ObjectCsv {
 function Read-MetricsCsv {
     # Returns an ordered map of ResourceKind -> list of statKeys, in file order.
     param([string]$Path, [int]$MaxColumns)
-    $columns = 0..($MaxColumns - 1) | ForEach-Object { "c$_" }
+    # One column more than allowed, so a row that is too long is seen instead of cut short.
+    $columns = 0..$MaxColumns | ForEach-Object { "c$_" }
     $map = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::OrdinalIgnoreCase)
     $lines = @(Get-Content -Path $Path | Where-Object { $_ -and $_.Trim() })
     $lineNumber = 0
@@ -225,8 +237,11 @@ function Read-MetricsCsv {
         $kind = "$($row.c0)".Trim()
         if ($lineNumber -eq 1 -and $kind -ieq 'ResourceKind') { continue }   # header row
         if (-not $kind) { continue }
+        if ("$($row."c$MaxColumns")".Trim()) {
+            throw "Metrics CSV line $lineNumber ('$kind') lists more than $($MaxColumns - 1) statKeys. Split it across two runs."
+        }
         if (-not $map.Contains($kind)) { $map[$kind] = New-Object System.Collections.Generic.List[string] }
-        foreach ($column in $columns[1..($columns.Count - 1)]) {
+        foreach ($column in $columns[1..($MaxColumns - 1)]) {
             $key = "$($row.$column)".Trim()
             if ($key -and -not $map[$kind].Contains($key)) { $map[$kind].Add($key) }
         }
@@ -274,12 +289,18 @@ if (-not (Test-Path -LiteralPath $OutputDirectory)) {
 
 #region TLS
 $script:skipCertificateCheck = $false
+$restoreCallback = $false
+$previousCallback = $null
 if ($PSVersionTable.PSVersion.Major -ge 6) {
     $script:skipCertificateCheck = $ignoreSSL
 }
 else {
-    # Windows PowerShell: make sure TLS 1.2 is offered, and skip validation only when asked.
+    # Windows PowerShell: make sure TLS 1.2 is offered. Certificate validation is a setting of
+    # the whole session there, so set it for this run either way and put it back at the end:
+    # otherwise an earlier run that turned validation off would leave it off for this one.
     [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+    $previousCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+    $restoreCallback = $true
     if ($ignoreSSL) {
         if (-not ('OpsMetricsTrustAll' -as [type])) {
             Add-Type -TypeDefinition @"
@@ -294,10 +315,14 @@ public static class OpsMetricsTrustAll {
         }
         [OpsMetricsTrustAll]::Enable()
     }
+    else {
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $null
+    }
 }
 if ($ignoreSSL) { Write-Warning "TLS certificate validation is OFF for this run." }
 #endregion
 
+try {
 $apiBase = "https://$vROPSFQDN/suite-api/api"
 $startMs = ConvertTo-UnixMs $StartTime
 $endMs = ConvertTo-UnixMs $EndTime
@@ -408,6 +433,9 @@ try {
                 $response = Invoke-OpsApi -Method Post -Uri "$apiBase/resources/stats/query?_no_links=true" -Headers $headers -Body $query
             }
             catch {
+                if ((Get-HttpStatus $_) -eq 401) {
+                    throw "Operations rejected the API token part way through (HTTP 401, most likely expired). $outputFile is incomplete. Run the remaining objects again, in smaller sets."
+                }
                 $failedBatches++
                 Write-Warning "Batch failed (objects $($offset + 1) to $($last + 1) of '$resourceKind', HTTP $(Get-HttpStatus $_)): $($_.Exception.Message)"
                 continue
@@ -446,11 +474,11 @@ try {
                     $row = [ordered]@{
                         ObjectName   = $item.FriendlyName
                         ResourceId   = $item.ResourceId
-                        Timestamp    = $moment.LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss')
-                        TimestampUtc = $moment.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
+                        Timestamp    = $moment.LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss', $script:invariant)
+                        TimestampUtc = $moment.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ', $script:invariant)
                     }
                     foreach ($key in $statKeys) {
-                        if ($byTime[$ts].ContainsKey($key)) { $row[$key] = $byTime[$ts][$key] } else { $row[$key] = $null }
+                        if ($byTime[$ts].ContainsKey($key)) { $row[$key] = Format-Invariant $byTime[$ts][$key] } else { $row[$key] = $null }
                     }
                     $rows.Add([PSCustomObject]$row)
                 }
@@ -482,3 +510,7 @@ finally {
 
 if ($notFound -gt 0) { Write-Warning "$notFound requested object(s) were not found in inventory." }
 if ($failedBatches -gt 0) { throw "$failedBatches batch(es) could not be retrieved. The output files are incomplete." }
+}
+finally {
+    if ($restoreCallback) { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $previousCallback }
+}

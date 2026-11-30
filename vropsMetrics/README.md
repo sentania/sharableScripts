@@ -5,16 +5,16 @@
 `get-vROPsmetrics.ps1` signs in to VCF Operations (Aria Operations, vROps), looks up the objects you
 name, queries the metrics you list for them in batches, and writes one CSV per resource kind.
 
-It runs on Windows PowerShell 5.1 and PowerShell 7. It was tested on PowerShell 7.5 against VCF
-Operations 9.1 with `VirtualMachine` and `HostSystem` objects; Windows PowerShell 5.1 has not been
-tested since the last rewrite.
+It is written for Windows PowerShell 5.1 (with .NET Framework 4.6 or later) and PowerShell 7. It was
+tested on PowerShell 7.5 against VCF Operations 9.1 with `VirtualMachine` and `HostSystem` objects.
+Windows PowerShell 5.1 has not been tested since the last rewrite.
 
 ## Input files
 
 - **Objects CSV:** two columns, `ObjectName` and `ResourceKind`. A header row is optional.
 - **Metrics CSV:** the first column is `ResourceKind`; the remaining columns are the `statKey` values
   to query (for example `cpu|usage_average`, `mem|workload`). The first row is a header. A row may
-  list more statKeys than the header has columns.
+  list more statKeys than the header has columns, up to 200. Keep each row on one line.
 
 `objects.csv` and `metrics.csv` here are examples. The two `*Dictionary.json` files list statKeys.
 
@@ -51,9 +51,16 @@ Things to know:
 
 - Names are matched within their resource kind, ignoring case. If several objects of a kind share a
   name, all of them are returned and `ResourceId` tells them apart.
-- An object that is not found, or returns no data, gets a warning and no rows.
+- An object that is not found, or returns no data, gets a warning and no rows. The run still ends
+  successfully, so read the warnings: a misspelled name does not stop it.
+- Numbers and times are written the same way whatever the machine's regional settings (a period for
+  the decimal point).
+- `Timestamp` is local time, so the hour repeats when clocks go back; `TimestampUtc` does not. A
+  start or end time inside that repeated hour needs an offset (`2025-11-02T01:30:00-05:00`) to say
+  which one is meant.
 - A kind with no data still gets a file, with only the header row.
-- If any batch cannot be retrieved the script writes what it has and then ends with an error.
+- If any batch cannot be retrieved the script writes what it has and then ends with an error. It
+  stops at once if Operations rejects the token mid-run (a run that outlasts the token's life).
 - An existing output file for a kind is replaced.
 
 ## Usage example
@@ -76,4 +83,5 @@ Things to know:
 - Duplicate names, more than about 1,000 objects of a kind, and inventories over 10,000 objects no
   longer fail or lose objects.
 - `-ignoreSSL` now does what it says. Before, certificate validation was always off on Windows
-  PowerShell.
+  PowerShell, and stayed off for the rest of that session. On Windows PowerShell the script now sets
+  validation for its own run and puts the session's setting back when it ends.
